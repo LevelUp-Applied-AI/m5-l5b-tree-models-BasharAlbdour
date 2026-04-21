@@ -30,6 +30,9 @@ from sklearn.metrics import (PrecisionRecallDisplay, average_precision_score,
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier, plot_tree
+from sklearn.metrics import precision_score, f1_score
+from sklearn.inspection import permutation_importance
+
 
 
 NUMERIC_FEATURES = ["tenure", "monthly_charges", "total_charges",
@@ -321,6 +324,199 @@ def find_tree_vs_linear_disagreement(rf_model, lr_model, X_test_raw,
     #       dict with all six fields populated.
     #pass
 
+def threshold_sweep(model, X_test, y_test, output_path, 
+                    threshold_min=0.1, threshold_max=0.9, step=0.05):
+    
+    y_prob = model.predict_proba(X_test)[:, 1]
+    thresholds = np.arange(threshold_min, threshold_max + step, step)
+
+    precisions, recalls, f1s = [], [], []
+
+    for t in thresholds:
+        y_pred = (y_prob >= t).astype(int)
+        precisions.append(precision_score(y_test, y_pred, zero_division=0))
+        recalls.append(recall_score(y_test, y_pred, zero_division=0))
+        f1s.append(f1_score(y_test, y_pred, zero_division=0))
+
+    # Find key thresholds
+    best_f1_idx = np.argmax(f1s)
+    best_f1_threshold = thresholds[best_f1_idx]
+
+    recall_80_threshold = None
+    for t, r in zip(thresholds, recalls):
+        if r >= 0.80:
+            recall_80_threshold = t
+            break
+
+    # Plot
+    fig, ax = plt.subplots(figsize=(10, 6))
+    ax.plot(thresholds, precisions, label="Precision", marker="o")
+    ax.plot(thresholds, recalls, label="Recall", marker="o")
+    ax.plot(thresholds, f1s, label="F1", marker="o")
+    ax.axvline(best_f1_threshold, color="green", linestyle="--",
+               label=f"Best F1 threshold = {best_f1_threshold:.2f}")
+    if recall_80_threshold:
+        ax.axvline(recall_80_threshold, color="red", linestyle="--",
+                   label=f"80% Recall threshold = {recall_80_threshold:.2f}")
+    ax.set_xlabel("Threshold")
+    ax.set_ylabel("Score")
+    ax.set_title("Precision, Recall, F1 vs Threshold (RF Balanced)")
+    ax.legend()
+    ax.grid(True)
+    plt.savefig(output_path, bbox_inches="tight")
+    plt.close(fig)
+
+    return {
+        "thresholds": thresholds,
+        "precisions": precisions,
+        "recalls": recalls,
+        "f1s": f1s,
+        "best_f1_threshold": best_f1_threshold,
+        "best_f1_score": f1s[best_f1_idx],
+        "recall_80_threshold": recall_80_threshold
+    }
+
+def plot_permutation_vs_mdi(model, X_test, y_test, feature_names, output_path):
+    
+    mdi = dict(zip(feature_names, model.feature_importances_))
+    mdi_sorted = dict(sorted(mdi.items(), key=lambda x: x[1], reverse=True))
+
+    perm_result = permutation_importance(
+        model, X_test, y_test,
+        n_repeats=30,
+        random_state=42,
+        scoring="average_precision"
+    )
+    perm = dict(zip(feature_names, perm_result.importances_mean))
+    perm_sorted = dict(sorted(perm.items(), key=lambda x: x[1], reverse=True))
+
+    features = list(mdi_sorted.keys())  # MDI order as reference
+    x = np.arange(len(features))
+    width = 0.35
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+    fig.suptitle("Feature Importance: MDI vs Permutation Importance (RF Balanced)",
+                 fontsize=13)
+
+    mdi_values = [mdi_sorted[f] for f in features]
+    axes[0].barh(features, mdi_values, color="steelblue")
+    axes[0].set_title("MDI (Mean Decrease in Impurity)")
+    axes[0].set_xlabel("Importance")
+    axes[0].invert_yaxis()
+    axes[0].grid(axis="x", alpha=0.3)
+    for i, v in enumerate(mdi_values):
+        axes[0].text(v + 0.001, i, f"{v:.3f}", va="center", fontsize=9)
+
+    perm_features = list(perm_sorted.keys())
+    perm_values = [perm_sorted[f] for f in perm_features]
+    colors = ["steelblue" if v >= 0 else "salmon" for v in perm_values]
+    axes[1].barh(perm_features, perm_values, color=colors)
+    axes[1].set_title("Permutation Importance (test set, scoring=AP)")
+    axes[1].set_xlabel("Mean decrease in AP")
+    axes[1].invert_yaxis()
+    axes[1].grid(axis="x", alpha=0.3)
+    axes[1].axvline(0, color="black", linewidth=0.8)
+    for i, v in enumerate(perm_values):
+        axes[1].text(v + 0.0005, i, f"{v:.3f}", va="center", fontsize=9)
+
+    plt.tight_layout()
+    plt.savefig(output_path, bbox_inches="tight")
+    plt.close(fig)
+
+    return {"mdi": mdi_sorted, "permutation": perm_sorted}
+
+class CustomVotingEnsemble:
+
+    def __init__(self, classifiers, names=None):
+        self.classifiers = classifiers
+        self.names = names or [f"clf_{i}" for i in range(len(classifiers))]
+
+    def fit(self, X, y):
+        """Fit all classifiers on X, y."""
+        for clf in self.classifiers:
+            clf.fit(X, y)
+        return self
+
+    def _get_proba(self, X):
+        all_probas = []
+        for clf in self.classifiers:
+            proba = clf.predict_proba(X)
+            # Handle potential class ordering differences
+            class_order = list(clf.classes_)
+            if class_order != [0, 1]:
+                # Reorder columns to match [0, 1]
+                idx_0 = class_order.index(0)
+                idx_1 = class_order.index(1)
+                proba = proba[:, [idx_0, idx_1]]
+            all_probas.append(proba)
+        return np.mean(all_probas, axis=0)
+
+    def predict_proba(self, X):
+        return self._get_proba(X)
+
+    def predict(self, X):
+        votes = np.array([clf.predict(X) for clf in self.classifiers])
+        # Majority vote: sum votes, round to 0 or 1
+        majority = (votes.sum(axis=0) >= len(self.classifiers) / 2).astype(int)
+        return majority
+
+def run_custom_ensemble(X_train, X_test, y_train, y_test,
+                        X_train_scaled, X_test_scaled, feature_names):
+    
+    # Build individual models — already fitted separately, but ensemble
+    # needs its own fitted copies
+    lr = LogisticRegression(max_iter=1000, random_state=42)
+    dt = DecisionTreeClassifier(max_depth=5, class_weight="balanced",
+                                random_state=42)
+    rf = RandomForestClassifier(n_estimators=100, max_depth=10,
+                                class_weight="balanced", random_state=42)
+
+    # LR needs scaled features — wrap it with a pipeline so the ensemble
+    # can call .predict() and .predict_proba() on the same X
+    from sklearn.pipeline import Pipeline
+
+    lr_pipeline = Pipeline([
+        ("scaler", StandardScaler()),
+        ("lr", LogisticRegression(max_iter=1000, random_state=42))
+    ])
+
+    # Build and fit ensemble on raw features
+    # (lr_pipeline handles its own scaling internally)
+    ensemble = CustomVotingEnsemble(
+        classifiers=[lr_pipeline, dt, rf],
+        names=["Logistic Regression", "Decision Tree", "Random Forest"]
+    )
+    ensemble.fit(X_train, y_train)
+
+    # Evaluate all models
+    models = {
+        "Logistic Regression": lr_pipeline,
+        "Decision Tree (balanced)": dt,
+        "Random Forest (balanced)": rf,
+        "Custom Ensemble": ensemble
+    }
+
+    results = {}
+    print("\n--- Tier 3: Custom Voting Ensemble ---")
+    for name, model in models.items():
+        y_pred = model.predict(X_test)
+        y_prob = model.predict_proba(X_test)[:, 1]
+        pr_auc = average_precision_score(y_test, y_prob)
+
+        print(f"\n  {name}  |  PR-AUC: {pr_auc:.3f}")
+        print(classification_report(y_test, y_pred, zero_division=0))
+
+        report = classification_report(y_test, y_pred, zero_division=0,
+                                       output_dict=True)
+        results[name] = {
+            "pr_auc": pr_auc,
+            "f1": report["1"]["f1-score"],
+            "recall": report["1"]["recall"],
+            "precision": report["1"]["precision"]
+        }
+
+    return results
+
 
 def main():
     """Orchestrate all 7 lab tasks. Run with: python lab_trees.py"""
@@ -360,7 +556,9 @@ def main():
             print("Feature importances:")
             for name, value in imp.items():
                 print(f"  {name:<22s} {value:.3f}")
-
+        
+            
+            
     # Task 4: Balanced RF + recall@0.5 comparison + PR-AUC
     rf_bal = build_random_forest(X_train, y_train, class_weight="balanced")
     if rf is not None and rf_bal is not None:
@@ -368,11 +566,30 @@ def main():
         print(classification_report(y_test, rf.predict(X_test), zero_division=0))
         print(f"\n--- Random Forest Balanced ---")
         print(classification_report(y_test, rf_bal.predict(X_test), zero_division=0))
+         # Tier 2: Permutation importance
+        print(f"\n--- Tier 2: Permutation vs MDI Importance ---")
+        perm_results = plot_permutation_vs_mdi(
+            rf_bal,
+            X_test, y_test, NUMERIC_FEATURES,
+            "results/permutation_vs_mdi.png"
+        )
+        print("MDI ranking:")
+        for name, val in perm_results["mdi"].items():
+            print(f"  {name:<22s} {val:.3f}")
+        print("Permutation ranking:")
+        for name, val in perm_results["permutation"].items():
+            print(f"  {name:<22s} {val:.3f}")
         r_def = evaluate_recall_at_threshold(rf, X_test, y_test, threshold=0.5)
         r_bal = evaluate_recall_at_threshold(rf_bal, X_test, y_test, threshold=0.5)
         print(f"\n--- class_weight effect at default 0.5 threshold ---")
         print(f"  RF default recall@0.5:  {r_def:.3f}")
         print(f"  RF balanced recall@0.5: {r_bal:.3f}  (ratio: {r_bal / max(r_def, 1e-9):.2f}x)")
+        sweep = threshold_sweep(rf_bal, X_test, y_test, 
+                                "results/threshold_sweep.png")
+        print(f"\n--- Tier 1: Threshold Sweep (RF Balanced) ---")
+        print(f"  Best F1 threshold:      {sweep['best_f1_threshold']:.2f}  "
+              f"(F1={sweep['best_f1_score']:.3f})")
+        print(f"  80% recall threshold:   {sweep['recall_80_threshold']}")
 
         auc_def = compute_pr_auc(rf, X_test, y_test)
         auc_bal = compute_pr_auc(rf_bal, X_test, y_test)
@@ -400,6 +617,12 @@ def main():
             print(f"  RF P(churn=1)={d['rf_proba']:.3f}  LR P(churn=1)={d['lr_proba']:.3f}")
             print(f"  |diff| = {d['prob_diff']:.3f}   true label = {d['true_label']}")
             print(f"  Feature values: {d['feature_values']}")
+    
+    ensemble_results = run_custom_ensemble(
+        X_train, X_test, y_train, y_test,
+        X_train_scaled, X_test_scaled, NUMERIC_FEATURES
+    )
+            
 
 
 if __name__ == "__main__":
